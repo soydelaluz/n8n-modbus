@@ -19,7 +19,7 @@ export const createClient = async (credentials: ModbusCredential): Promise<modbu
 				reject(new ApplicationError(err.message));
 				return;
 			}
-
+			client.setTimeout(timeout);
 			resolve(client);
 		});
 	});
