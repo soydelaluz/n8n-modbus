@@ -4,17 +4,18 @@ import type {
 	INodeType,
 	INodeTypeDescription,
 	ITriggerResponse,
-	IRun,
 } from 'n8n-workflow';
 import { NodeOperationError } from 'n8n-workflow';
 import { createClient, extractModbusData, type ModbusCredential } from './GenericFunctions';
 import { TCPStream } from 'modbus-stream';
 import { ModbusDataType } from './types';
 
-interface Options {
-	jsonParseBody: boolean;
-	parallelProcessing: boolean;
-}
+// Using a static map for connection pooling.
+// This survives reloads of the workflow, and n8n's internal mechanics.
+// Key: string (e.g. "host:port"), Value: TCPStream client
+let connections: Map<string, TCPStream> = new Map();
+let pollers: Map<string, NodeJS.Timeout> = new Map();
+
 
 export class ModbusTrigger implements INodeType {
 	description: INodeTypeDescription = {
@@ -122,46 +123,76 @@ export class ModbusTrigger implements INodeType {
 	};
 
 	async trigger(this: ITriggerFunctions): Promise<ITriggerResponse> {
-		let poller: NodeJS.Timeout;
-		let client: TCPStream;
+		const credentials = await this.getCredentials<ModbusCredential>('modbusApi');
+		const memoryAddress = this.getNodeParameter('memoryAddress') as number;
+		const unitId = this.getNodeParameter('unitId', 1);
+		const dataType = this.getNodeParameter('dataType', 'int16') as ModbusDataType;
+		const quantity = this.getNodeParameter('quantity') as number;
+		const polling = this.getNodeParameter('polling') as number;
 
-		try {
-			const credentials = await this.getCredentials<ModbusCredential>('modbusApi');
-			const memoryAddress = this.getNodeParameter('memoryAddress') as number;
-			const unitId = this.getNodeParameter('unitId', 1);
-			const dataType = this.getNodeParameter('dataType', 'int16') as ModbusDataType;
-			const quantity = this.getNodeParameter('quantity') as number;
-			const polling = this.getNodeParameter('polling') as number;
-			const options = this.getNodeParameter('options') as Options;
+		if (isNaN(memoryAddress)) {
+			throw new NodeOperationError(this.getNode(), 'Memory address must be a valid number.');
+		}
 
-			// Parse the memory address as an integer
-			if (isNaN(memoryAddress)) {
-				throw new NodeOperationError(this.getNode(), 'Memory address must be a valid number.');
+		const connectionIdentifier = `${credentials.host}:${credentials.port}`;
+
+		const getClient = async (): Promise<TCPStream> => {
+			let client = connections.get(connectionIdentifier);
+
+			if (client && client.isOpen) {
+				return client;
 			}
 
-			// Connect to the MODBUS TCP device
-			client = await createClient(credentials);
+			if (client) {
+				// It exists but it's not open, ensure it's destroyed
+				client.destroy();
+			}
 
+			client = await createClient(credentials);
+			connections.set(connectionIdentifier, client);
+
+			// Handle connection errors
+			client.on('error', (err) => {
+				this.emit([this.helpers.returnJsonArray([{ error: err.message }])]);
+				client?.destroy(); // Use destroy to immediately kill the socket
+				connections.delete(connectionIdentifier);
+			});
+
+			return client;
+		};
+
+
+		const startPolling = async () => {
+			// If a poller for this connection already exists, clear it before starting a new one.
+			if (pollers.has(connectionIdentifier)) {
+				clearInterval(pollers.get(connectionIdentifier)!);
+				pollers.delete(connectionIdentifier);
+			}
+
+			let previousData: Buffer[] | undefined;
 			const compareBuffers = (buf1?: Buffer[], buf2?: Buffer[]) => {
 				if (!buf1 || !buf2 || buf1.length !== buf2.length) return false;
 				return buf1.every((b, i) => b.equals(buf2[i]));
 			};
 
-			if (this.getMode() === 'trigger') {
-				const donePromise = !options.parallelProcessing
-					? this.helpers.createDeferredPromise<IRun>()
-					: undefined;
 
-				let previousData: Buffer[] | undefined;
-
-				// Start polling for changes
-				poller = setInterval(() => {
+			const poller = setInterval(async () => {
+				try {
+					const client = await getClient();
 					client.readHoldingRegisters(
 						{ address: memoryAddress, quantity, extra: { unitId } },
 						(err, data) => {
 							if (err) {
-								clearInterval(poller);
-								throw new NodeOperationError(this.getNode(), err.message);
+								// On error, we assume the connection is dead.
+								// The 'error' event on the client will handle cleanup.
+								this.emit([this.helpers.returnJsonArray([{ error: err.message }])]);
+								client.destroy();
+								connections.delete(connectionIdentifier);
+								if (pollers.has(connectionIdentifier)) {
+									clearInterval(pollers.get(connectionIdentifier)!);
+									pollers.delete(connectionIdentifier);
+								}
+								return;
 							}
 
 							if (!compareBuffers(previousData, data?.response.data)) {
@@ -171,57 +202,79 @@ export class ModbusTrigger implements INodeType {
 										? extractModbusData(this.getNode(), previousData, dataType)
 										: undefined,
 								};
-
 								this.emit([this.helpers.returnJsonArray([returnData])]);
-								if (donePromise) {
-									donePromise.promise;
-								}
 							}
 						},
 					);
-				}, polling);
-			}
+				} catch (error) {
+					// This will catch errors from getClient (e.g. connection failed)
+					if (error instanceof Error) {
+						this.emit([this.helpers.returnJsonArray([{ error: error.message }])]);
+					}
+					// Stop polling on connection error
+					if (pollers.has(connectionIdentifier)) {
+						clearInterval(pollers.get(connectionIdentifier)!);
+						pollers.delete(connectionIdentifier);
+					}
+				}
+			}, polling);
+			pollers.set(connectionIdentifier, poller);
+		};
 
-			const manualTriggerFunction = async () => {
-				return new Promise<void>((resolve, reject) => {
-					let cycle = 0;
-					let previousData: Buffer[] | undefined;
-
-					poller = setInterval(() => {
-						client.readHoldingRegisters({ address: memoryAddress, quantity }, (err, data) => {
-							if (err) {
-								clearInterval(poller);
-								reject(new NodeOperationError(this.getNode(), err.message));
-								return;
-							}
-
-							if (!compareBuffers(previousData, data?.response.data) || cycle === 0) {
-								previousData = data?.response.data;
-								if (cycle > 0) {
-									const returnData: IDataObject = {
-										data: previousData?.map((value) => value.readInt16BE(0)),
-									};
-									this.emit([this.helpers.returnJsonArray([returnData])]);
-									clearInterval(poller);
-									resolve();
-								}
-								cycle++;
-							}
-						});
-					}, polling);
-				});
-			};
-
-			const closeFunction = async () => {
-				clearInterval(poller);
-			};
-
-			return {
-				closeFunction,
-				manualTriggerFunction,
-			};
-		} catch (error) {
-			throw error;
+		if (this.getMode() === 'trigger') {
+			await startPolling();
 		}
+
+		const closeFunction = async () => {
+			const poller = pollers.get(connectionIdentifier);
+			if (poller) {
+				clearInterval(poller);
+				pollers.delete(connectionIdentifier);
+			}
+			// Note: We do not close the connection here, to allow for reuse.
+			// It will be closed on destroy.
+		};
+
+		const manualTriggerFunction = async () => {
+			// Manual trigger should be a one-off, not a poll
+			const client = await getClient();
+			return new Promise<void>((resolve) => {
+				client.readHoldingRegisters({ address: memoryAddress, quantity, extra: { unitId } }, (err, data) => {
+					if (err) {
+						this.emit([this.helpers.returnJsonArray([{ error: err.message }])]);
+						client.destroy();
+						connections.delete(connectionIdentifier);
+						return resolve();
+					}
+
+					const returnData: IDataObject = {
+						data: data?.response.data
+							? extractModbusData(this.getNode(), data.response.data, dataType)
+							: undefined,
+					};
+					this.emit([this.helpers.returnJsonArray([returnData])]);
+					return resolve();
+				});
+			});
+		};
+
+		return {
+			closeFunction,
+			manualTriggerFunction,
+		};
+	}
+
+	async destroy(this: ITriggerFunctions) {
+		// This method is called when the node is deleted or the workflow is stopped.
+		// We need to clean up all connections and pollers.
+		pollers.forEach(poller => clearInterval(poller));
+		pollers.clear();
+
+		connections.forEach(client => {
+			if (client && client.isOpen) {
+				client.close(()=>{});
+			}
+		});
+		connections.clear();
 	}
 }

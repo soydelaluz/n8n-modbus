@@ -53,6 +53,7 @@
 		"n8n-workflow": "*"
 	},
 	"dependencies": {
+		"eslint": "^8.57.1",
 		"modbus-stream": "^0.46.0"
 	}
 }
